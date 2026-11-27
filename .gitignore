@@ -31,3 +31,4 @@ Thumbs.db
 # MLflow local tracking store
 mlruns/
 mlartifacts/
+mlruns_registry_demo/
