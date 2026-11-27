@@ -2,9 +2,14 @@
 
 from dataclasses import dataclass, field
 
+import numpy as np
+from sklearn.feature_selection import RFE
 from sklearn.linear_model import LinearRegression
+from sklearn.model_selection import GroupKFold, cross_val_score
+from sklearn.pipeline import Pipeline
 
-from air_quality import data, evaluation, features, selection
+from air_quality import data, evaluation, features
+from air_quality.transformers import AirQualityCleaner
 
 DEFAULT_COLUMNS = [
     "city",
@@ -99,7 +104,8 @@ class AdvancedPipelineConfig:
     )
     # None means the identifier/target columns plus every satellite column in the data
     columns: list[str] | None = None
-    missing_threshold: float = 0.7
+    # Module 7: at 0.6 the drop decision depends on which cities are in the training fold
+    missing_threshold: float = 0.6
     n_features_to_select: int = 8
     # Module 5: best grid point found by tune_xgboost in the Module 5 notebook
     xgb_params: dict = field(
@@ -134,25 +140,40 @@ def run_advanced(config: AdvancedPipelineConfig | None = None) -> dict:
         base_columns = [c for c in DEFAULT_COLUMNS if not c.startswith(SATELLITE_PREFIXES)]
         columns = base_columns + satellite_columns(train_df.columns)
     scoped = data.restrict_to_scope(train_df, config.cities, columns)
+    # Adding month/dayofweek learns nothing from the data, so it can stay outside the Pipeline
+    enriched = features.add_temporal_features(scoped)
 
-    # Module 2: drop columns too empty to fill before filling the rest per city
-    to_drop = data.columns_above_missing_threshold(scoped, config.missing_threshold)
-    reduced = data.drop_columns(scoped, to_drop)
-    fillable_columns = [c for c in reduced.columns if c not in ("city", "date")]
-    cleaned = data.fill_missing_by_city(reduced, fillable_columns)
-    enriched = features.add_temporal_features(cleaned)
-
-    feature_cols = features.feature_columns(enriched)
-
-    # Module 4: keep only the features RFE finds useful, avoiding redundant ones
-    feature_cols = selection.select_features_rfe(
-        LinearRegression(), enriched, feature_cols, n_features_to_select=config.n_features_to_select
-    )
+    X = enriched.drop(columns="pm2_5")
+    y = enriched["pm2_5"]
+    groups = enriched["city"]
 
     # Module 5: XGBoost with the tuned parameters (xgboost is optional, so imported here)
     from xgboost import XGBRegressor
 
-    model = XGBRegressor(n_estimators=100, random_state=42, **config.xgb_params)
+    # Module 7: every step that learns from data (Module 2's drop decision, Module 4's
+    # RFE, the model) is fitted again inside each fold, on its training cities only
+    pipeline = Pipeline(
+        [
+            ("cleaner", AirQualityCleaner(missing_threshold=config.missing_threshold)),
+            ("rfe", RFE(LinearRegression(), n_features_to_select=config.n_features_to_select)),
+            ("model", XGBRegressor(n_estimators=100, random_state=42, **config.xgb_params)),
+        ]
+    )
 
-    # Module 3: hold out each city in turn instead of a single manual split
-    return evaluation.evaluate_group_cv(model, enriched, feature_cols, groups_col="city")
+    # Module 3: hold out each city in turn; the splits are listed once so each
+    # score can be matched with the city it was computed on
+    splits = list(GroupKFold(n_splits=groups.nunique()).split(X, y, groups))
+    scores = cross_val_score(
+        pipeline, X, y, groups=groups, cv=splits, scoring="neg_root_mean_squared_error"
+    )
+    rmse_per_fold = -scores
+
+    folds = [
+        {"test_group": groups.iloc[test_idx[0]], "rmse": float(rmse)}
+        for (_, test_idx), rmse in zip(splits, rmse_per_fold)
+    ]
+    return {
+        "folds": folds,
+        "rmse_mean": float(np.mean(rmse_per_fold)),
+        "rmse_std": float(np.std(rmse_per_fold)),
+    }
