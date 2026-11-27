@@ -39,9 +39,42 @@ def main() -> None:
     # registry.promote_to_champion(MODEL_NAME, <the better version>) for
     # whichever one scored lower, and print a short summary of both
     # candidates and which one won.
+    train_df, _ = data.load_datasets()
+    columns = [c for c in train_df.columns if c not in EXCLUDED_RAW_COLUMNS]
+    scoped = data.restrict_to_scope(train_df, ALL_CITIES, columns)
+    enriched = features.add_temporal_features(scoped)
 
+    candidates = {"LinearRegression": LinearRegression, "Ridge": Ridge}
+    results = {}
+    for name, model_class in candidates.items():
+        # Two separate instances: RFE and the final model must not share one object
+        pipeline = Pipeline(
+            [
+                ("cleaner", AirQualityCleaner(missing_threshold=0.6)),
+                ("selector", RFE(estimator=model_class(), n_features_to_select=8)),
+                ("model", model_class()),
+            ]
+        )
+        scores = cross_val_score(
+            pipeline,
+            enriched,
+            enriched["pm2_5"],
+            groups=enriched["city"],
+            cv=GroupKFold(n_splits=4),
+            scoring="neg_root_mean_squared_error",
+        )
+        rmse_mean = float(-scores.mean())
 
+        # cross_val_score only estimates performance: the registered version is
+        # trained on the whole dataset
+        pipeline.fit(enriched, enriched["pm2_5"])
+        version = registry.register_pipeline(pipeline, MODEL_NAME)
+        results[name] = {"version": version, "rmse_mean": rmse_mean}
+        print(f"{name}: version {version}, rmse_mean {rmse_mean:.2f}")
 
+    winner = min(results, key=lambda name: results[name]["rmse_mean"])
+    registry.promote_to_champion(MODEL_NAME, results[winner]["version"])
+    print(f"Champion: {winner} (version {results[winner]['version']})")
 
 
 if __name__ == "__main__":
